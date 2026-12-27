@@ -161,7 +161,10 @@
             const [registrations, setRegistrations] = React.useState([]);
             const [view, setView] = React.useState('calendar'); 
             const [selectedMission, setSelectedMission] = React.useState(null);
-            const [systemSettings, setSystemSettings] = React.useState({ adminPassword: 'admin' });
+            // 改為 null，避免在資料庫還沒載入前就錯誤套用預設密碼 'admin'
+            const [systemSettings, setSystemSettings] = React.useState(null);
+            // 新增資料庫錯誤狀態，方便診斷 Firebase 規則過期或登入失敗
+            const [dbError, setDbError] = React.useState('');
             const [confirmData, setConfirmData] = React.useState({ isOpen: false, title: '', message: '', onConfirm: null });
 
             const showConfirm = (title, message, onConfirm) => {
@@ -175,10 +178,15 @@
             
             React.useEffect(() => {
                 const initAuth = async () => {
-                    if (!isCustomConfig && typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
-                        await auth.signInWithCustomToken(__initial_auth_token);
-                    } else {
-                        await auth.signInAnonymously().catch(error => console.error("登入失敗:", error));
+                    try {
+                        if (!isCustomConfig && typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+                            await auth.signInWithCustomToken(__initial_auth_token);
+                        } else {
+                            await auth.signInAnonymously();
+                        }
+                    } catch (error) {
+                        console.error("登入失敗:", error);
+                        setDbError(`Firebase 匿名登入失敗 (${error.code || error.message})，請確認後台是否已啟用匿名登入並將網域加入授權清單。`);
                     }
                 };
                 initAuth();
@@ -190,7 +198,10 @@
                 if (!user) return;
                 const unsubMissions = getCollectionRef('missions').onSnapshot((snapshot) => {
                     setMissions(snapshot.docs.map(d => ({ id: d.id, ...d.data() })));
-                }, (err) => console.error("Missions error", err));
+                }, (err) => {
+                    console.error("Missions error", err);
+                    setDbError(`讀取任務失敗 (${err.code})：請檢查 Firebase Firestore 規則是否已過期。`);
+                });
 
                 const unsubRegs = getCollectionRef('registrations').onSnapshot((snapshot) => {
                     setRegistrations(snapshot.docs.map(d => ({ id: d.id, ...d.data() })));
@@ -198,9 +209,17 @@
 
                 const settingsRef = getSettingsDocRef();
                 const unsubSettings = settingsRef.onSnapshot((docSnap) => {
-                    if (docSnap.exists) setSystemSettings(docSnap.data());
-                    else settingsRef.set({ adminPassword: 'admin' });
-                }, (err) => console.error("Settings error", err));
+                    setDbError('');
+                    if (docSnap.exists) {
+                        setSystemSettings(docSnap.data());
+                    } else {
+                        // 不再自動覆寫資料庫，僅在記憶體中暫用預設密碼，待管理者於後台修改時再正式寫入
+                        setSystemSettings({ adminPassword: 'admin', isDefault: true });
+                    }
+                }, (err) => {
+                    console.error("Settings error", err);
+                    setDbError(`無法讀取系統設定 (${err.code})：Firebase 測試模式 30 天可能已過期，請前往 Firebase 後台更新 Firestore Rules。`);
+                });
 
                 return () => { unsubMissions(); unsubRegs(); unsubSettings(); };
             }, [user]);
@@ -238,6 +257,15 @@
                     </header>
 
                     <main className="flex-grow container mx-auto p-2 md:p-6">
+                        {dbError && (
+                            <div className="mb-4 p-4 bg-red-50 border-l-4 border-red-500 text-red-700 rounded-lg shadow-sm flex items-start gap-3">
+                                <i className="fas fa-exclamation-triangle mt-1 text-red-500"></i>
+                                <div className="text-sm">
+                                    <p className="font-bold">資料庫連線異常</p>
+                                    <p>{dbError}</p>
+                                </div>
+                            </div>
+                        )}
                         {view === 'calendar' && (
                             <CalendarView missions={missions} registrations={registrations} onMissionClick={handleMissionClick} />
                         )}
@@ -245,7 +273,7 @@
                             <MissionDetail mission={selectedMission} registrations={registrations.filter(r => r.missionId === selectedMission.id)} onBack={goHome} showConfirm={showConfirm} />
                         )}
                         {view === 'admin' && (
-                            <AdminDashboard systemSettings={systemSettings} missions={missions} registrations={registrations} onLogout={goHome} showConfirm={showConfirm} />
+                            <AdminDashboard systemSettings={systemSettings} dbError={dbError} missions={missions} registrations={registrations} onLogout={goHome} showConfirm={showConfirm} />
                         )}
                     </main>
 
@@ -588,7 +616,7 @@
         };
 
         // 4. Admin Dashboard
-        const AdminDashboard = ({ systemSettings, missions, registrations, onLogout, showConfirm }) => {
+        const AdminDashboard = ({ systemSettings, dbError, missions, registrations, onLogout, showConfirm }) => {
             const [isLoggedIn, setIsLoggedIn] = React.useState(false);
             const [loginPwd, setLoginPwd] = React.useState('');
             const [loginMsg, setLoginMsg] = React.useState({ type: '', text: '' });
@@ -607,7 +635,18 @@
             const handleLogin = (e) => {
                 e.preventDefault();
                 setLoginMsg({ type: '', text: '' });
-                if (loginPwd === systemSettings.adminPassword) {
+
+                if (dbError) {
+                    setLoginMsg({ type: 'error', text: '資料庫連線失敗，無法驗證密碼，請先排除上方紅色錯誤訊息。' });
+                    return;
+                }
+                if (!systemSettings) {
+                    setLoginMsg({ type: 'error', text: '正在從資料庫讀取設定，請稍候 1~2 秒再試。' });
+                    return;
+                }
+
+                const currentPwd = systemSettings.adminPassword || 'admin';
+                if (loginPwd === currentPwd) {
                     setLoginMsg({ type: 'success', text: '登入成功！正在跳轉...' });
                     setTimeout(() => setIsLoggedIn(true), 800);
                 } else {
@@ -666,13 +705,19 @@
             };
 
             if (!isLoggedIn) {
+                const isLoadingSettings = !systemSettings && !dbError;
                 return (
                     <div className="flex justify-center items-center py-10 fade-in">
                         <form onSubmit={handleLogin} className="bg-white p-8 rounded-xl shadow-lg w-full max-w-sm border">
                             <h2 className="text-2xl font-black mb-6 text-center text-slate-800">管理員登入</h2>
+                            {isLoadingSettings && (
+                                <div className="mb-4 p-3 text-center rounded-lg text-sm font-bold bg-blue-50 text-blue-700">
+                                    <i className="fas fa-spinner fa-spin mr-2"></i>正在連線資料庫讀取設定...
+                                </div>
+                            )}
                             {loginMsg.text && <div className={`mb-4 p-3 text-center rounded-lg text-sm font-bold ${loginMsg.type === 'error' ? 'bg-red-100 text-red-700' : 'bg-green-100 text-green-700'}`}>{loginMsg.text}</div>}
-                            <input className="w-full p-3 border rounded-lg mb-6 focus:ring-2 outline-none" type="password" placeholder="請輸入管理員密碼" value={loginPwd} onChange={e=>setLoginPwd(e.target.value)} />
-                            <button className="w-full bg-slate-800 text-white p-3 rounded-lg font-bold hover:bg-slate-700 transition shadow-md">登入系統</button>
+                            <input className="w-full p-3 border rounded-lg mb-6 focus:ring-2 outline-none" type="password" placeholder="請輸入管理員密碼" value={loginPwd} onChange={e=>setLoginPwd(e.target.value)} disabled={isLoadingSettings} />
+                            <button disabled={isLoadingSettings} className={`w-full text-white p-3 rounded-lg font-bold transition shadow-md ${isLoadingSettings ? 'bg-gray-400 cursor-not-allowed' : 'bg-slate-800 hover:bg-slate-700'}`}>登入系統</button>
                         </form>
                     </div>
                 );
